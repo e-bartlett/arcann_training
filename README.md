@@ -156,22 +156,12 @@ for `fix temp/csvr`).
 
 Explorations can also run on CPU nodes, which is useful when GPU queues are busy.
 LAMMPS then evaluates MACE with [symmetrix](https://github.com/wcwitt/symmetrix)
-(`pair_style symmetrix/mace`, a spline form of the model, OpenMP threads) instead of
+(`pair_style symmetrix/mace`) instead of
 ML-IAP on a GPU. The GPU LAMMPS build above can't do this: it has no `pair_symmetrix`
 and needs CUDA. So the CPU path needs its own LAMMPS build. Your `<system>.in` does not
 change: the CPU job swaps the pair style itself (see `FORK_README.md`).
 
-The build is a venv on top of the `mace_lammps` env (torch and mace-torch are needed to
-convert the models), with the symmetrix Python package, and LAMMPS built with
-`pair_symmetrix` + PYTHON + EXTRA-DUMP + EXTRA-FIX. It targets AVX-512, so CPU explorations
-must run on `avx512` nodes.
-
-> Members of `hpc_thompson` can use the existing build directly:
-> `SYMMETRIX_BUILD=/kuhpc/work/thompson/e497b540/symmetrix_build` (the default in the job
-> scripts). It was built before `build_symmetrix_cpu.sh` cleared the conda environment, so it
-> links against libraries in `e497b540`'s `basic` conda env and its standalone `lmp` binary
-> does not work. The job scripts only use its Python module, which does work. Rebuild with the
-> steps below for a self-contained copy.
+CPU LAMMPS env build:
 
 1. Get the sources into a build folder in `work`. LAMMPS must be the 10 Sep 2025 release or
    newer (tested: `stable`/`release` 13 Nov 2026, symmetrix 0.3.1):
@@ -183,9 +173,7 @@ must run on `avx512` nodes.
    cp /path/to/arcann_training/erb_user_files/mace_non_he/build_symmetrix_cpu.sh ./
    ```
 
-2. Submit the build (about 15 minutes) from a shell **with no conda env active**. The script
-   also clears conda's compiler and linker variables, because a leaked
-   `-rpath <env>/lib` makes the build depend on that env:
+2. Submit the build (about 15 minutes) from a shell **with no conda env active**:
 
    ```bash
    conda deactivate   # repeat until no env is active
@@ -198,12 +186,29 @@ must run on `avx512` nodes.
    `PYTHON, EXTRA-DUMP, EXTRA-FIX, pair symmetrix/mace: yes`, and there should be no `WARNING`
    about an RPATH.
 
-3. Point the CPU job scripts at it in the shell you run ArcaNN from (SLURM passes it on), or
-   change the default in the scripts:
+3. Point the CPU job scripts at it. Examples are in `erb_user_files/mace_non_he/`:
+   `job_lammps-deepmd_explore_cpu_kuhpc.sh` and `job-array_lammps-deepmd_explore_cpu_kuhpc.sh`
+   (copy them into your `user_files/`). Either export the path in the shell you run ArcaNN
+   from (SLURM passes it on), or change the `SYMMETRIX_BUILD` default in the scripts:
 
    ```bash
    export SYMMETRIX_BUILD=/kuhpc/work/thompson/t485j478/symmetrix_build
    ```
+
+To use it:
+
+1. `machine.json` needs a keyword with `"arch_type": "cpu"`, valid for exploration.
+   `erb_user_files/machine.json` has one, `sixhour_cpu_explore` (`sixhour` partition, `avx512`
+   nodes); copy it into your own `machine.json` if you don't use that file.
+2. For each iteration you want on CPU, set the exploration machine keyword in that iteration's
+   exploration `input.json` before `exploration prepare`:
+
+   ```json
+   "user_machine_keyword_exp": "sixhour_cpu_explore"
+   ```
+
+   ArcaNN then uses the `_cpu_` job scripts. Nothing else in `input.json` or `<system>.in`
+   changes. Leave the key out, or set it back to the GPU keyword, to explore on GPU again.
 
 To use other CPUs, set `ARCH_FLAGS` (for example `-march=x86-64-v3` for AVX2) when building,
 and change the `subpartition` of the CPU machine keyword to match.
