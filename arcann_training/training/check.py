@@ -103,25 +103,39 @@ def main(
         # so it's trivially "done".
         centroid_done = True
         if main_json.get("hydrated_electron_mode", False):
-            # training/prepare.py staged <iter>-training/centroid/ and
-            # training/launch.py sbatched its job. Done = centroid_<iter>.model
-            # written + train_centroid.py's final "best valid RMSE:" line in
-            # the log.
-            centroid_dir = current_path / "centroid"
-            centroid_model = centroid_dir / f"centroid_{padded_curr_iter}.model"
-            centroid_log = centroid_dir / "training.log"
-            centroid_done = (
-                centroid_model.is_file()
-                and centroid_log.is_file()
-                and any(
-                    line.strip().startswith("best valid RMSE:")
-                    for line in textfile_to_string_list(centroid_log)[-20:]
+            # training/prepare.py staged one job per committee member in
+            # <iter>-training/centroid/<m>/ and training/launch.py sbatched
+            # them. Member done = centroid_<m>_<iter>.model written, rsynced to
+            # NNP/, and train_centroid.py's final "best valid RMSE:" line in its
+            # log.
+            centroid_nb_models = training_json.get("centroid_nb_models", 1)
+            nnp_dir = training_path / "NNP"
+            for member in range(1, centroid_nb_models + 1):
+                member_dir = current_path / "centroid" / f"{member}"
+                member_name = f"centroid_{member}_{padded_curr_iter}.model"
+                member_log = member_dir / "training.log"
+                member_done = (
+                    (member_dir / member_name).is_file()
+                    and (nnp_dir / member_name).is_file()
+                    and member_log.is_file()
+                    and any(
+                        line.strip().startswith("best valid RMSE:")
+                        for line in textfile_to_string_list(member_log)[-20:]
+                    )
                 )
-            )
+                if not member_done:
+                    arcann_logger.critical(
+                        f"MACE Centroid Train - '{member}' not finished/failed."
+                    )
+                    centroid_done = False
+            # Member 1 doubles as the single model exploration propagates with.
+            if not (nnp_dir / f"centroid_{padded_curr_iter}.model").is_file():
+                arcann_logger.critical(
+                    f"MACE Centroid Train - NNP/centroid_{padded_curr_iter}.model missing."
+                )
+                centroid_done = False
             if centroid_done:
                 training_json["is_centroid_checked"] = True
-            else:
-                arcann_logger.critical(f"MACE Centroid Train - not finished/failed.")
 
         if force_done and centroid_done:
             training_json["is_checked"] = True

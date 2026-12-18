@@ -89,6 +89,10 @@ MACE_YAML_INPUT_KEYS = {
     "mace_valid_batch_size": ("valid_batch_size", 10),
 }
 
+# hydrated_electron_mode: size of the centroid-model committee
+# (input.json key centroid_nb_models).
+CENTROID_NB_MODELS_DEFAULT = 3
+
 
 def _set_yaml_keys(lines, values):
     """Set top-level ``key: value`` lines in a yaml text, keeping comments.
@@ -346,6 +350,31 @@ def _prepare_mace(
             arcann_logger.error(f"No {centroid_job_name} in {user_files_path}. Aborting...")
             return 1
 
+        # Committee of centroid models: centroid_nb_models members, each in
+        # centroid/<m>/ with its own seed, trained to NNP/centroid_<m>_<iter>.model.
+        # Priority: input.json > previous iteration > CENTROID_NB_MODELS_DEFAULT.
+        # Member 1 is also published as NNP/centroid_<iter>.model, the model
+        # exploration propagates with and compare_centroid_models.py scores.
+        if user_input_json.get("centroid_nb_models") not in (None, "default"):
+            centroid_nb_models = user_input_json["centroid_nb_models"]
+        else:
+            centroid_nb_models = previous_training_json.get(
+                "centroid_nb_models", CENTROID_NB_MODELS_DEFAULT
+            )
+        if (
+            isinstance(centroid_nb_models, bool)
+            or not isinstance(centroid_nb_models, int)
+            or centroid_nb_models < 1
+        ):
+            arcann_logger.error(
+                f"'centroid_nb_models' must be a positive integer "
+                f"(got {centroid_nb_models!r}). Aborting..."
+            )
+            return 1
+        training_json["centroid_nb_models"] = centroid_nb_models
+        current_input_json["centroid_nb_models"] = centroid_nb_models
+        arcann_logger.info(f"MACE Centroid committee: {centroid_nb_models} model(s).")
+
         centroid_dir = current_path / "centroid"
         centroid_dir.mkdir(exist_ok=True)
         (training_path / "NNP").mkdir(parents=True, exist_ok=True)
@@ -364,32 +393,64 @@ def _prepare_mace(
             )
             return 1
 
-        centroid_job = replace_in_slurm_file_general(
-            textfile_to_string_list(user_files_path / centroid_job_name),
-            machine_spec,
-            walltime_approx_s,
-            machine_walltime_format,
-            current_input_json["job_email"],
-        )
-        centroid_job = replace_substring_in_string_list(
-            centroid_job, "_R_CENTROID_NAME_", f"centroid_{padded_curr_iter}"
-        )
-        if curr_iter > 0:
-            prev_centroid = (
-                training_path / "NNP" / f"centroid_{str(curr_iter - 1).zfill(3)}.model"
+        # A single-model job staged in centroid/ by an earlier prepare would
+        # otherwise be mistaken for a member.
+        stale_job = centroid_dir / centroid_job_name
+        if stale_job.is_file():
+            stale_job.unlink()
+            arcann_logger.info(f"Removed the single-model {stale_job}.")
+
+        centroid_job_template = textfile_to_string_list(user_files_path / centroid_job_name)
+        if not any("_R_CENTROID_SEED_" in line for line in centroid_job_template):
+            arcann_logger.error(
+                f"{centroid_job_name} has no _R_CENTROID_SEED_: every committee "
+                f"member would train with the same seed. Aborting..."
             )
-            centroid_init_from = str(prev_centroid.resolve())
-        else:
+            return 1
+        nnp_dir = (training_path / "NNP").resolve()
+        padded_prev_iter = str(curr_iter - 1).zfill(3)
+        for member in range(1, centroid_nb_models + 1):
+            member_dir = centroid_dir / f"{member}"
+            member_dir.mkdir(exist_ok=True)
+            for xyz in ("train.xyz", "valid.xyz"):
+                subprocess.run(
+                    ["rsync", "-a", str(centroid_dir / xyz), str(member_dir / xyz)]
+                )
+
+            random.seed()
+            seed = int(f"{member}{random.randrange(0, 1000)}{padded_curr_iter}")
+
+            # Warm-start each member from its own predecessor; with none (the
+            # first committee iteration, or iteration 0) it cold-starts.
             centroid_init_from = ""
-        centroid_job = replace_substring_in_string_list(
-            centroid_job, "_R_CENTROID_INIT_FROM_", centroid_init_from
-        )
-        centroid_job = replace_substring_in_string_list(
-            centroid_job, "_R_CENTROID_NNP_DIR_", str((training_path / "NNP").resolve())
-        )
-        string_list_to_textfile(
-            centroid_dir / centroid_job_name, centroid_job, read_only=True
-        )
+            if curr_iter > 0:
+                prev_member = nnp_dir / f"centroid_{member}_{padded_prev_iter}.model"
+                if prev_member.is_file():
+                    centroid_init_from = str(prev_member)
+            arcann_logger.info(
+                f"MACE Centroid {member}: seed {seed}, "
+                + (f"warm start from {centroid_init_from}." if centroid_init_from else "cold start.")
+            )
+
+            centroid_job = replace_in_slurm_file_general(
+                centroid_job_template,
+                machine_spec,
+                walltime_approx_s,
+                machine_walltime_format,
+                current_input_json["job_email"],
+            )
+            for key, value in (
+                ("_R_CENTROID_NAME_", f"centroid_{member}_{padded_curr_iter}"),
+                # member 1 is also published under the single-model name
+                ("_R_CENTROID_ALIAS_", f"centroid_{padded_curr_iter}" if member == 1 else ""),
+                ("_R_CENTROID_SEED_", str(seed)),
+                ("_R_CENTROID_INIT_FROM_", centroid_init_from),
+                ("_R_CENTROID_NNP_DIR_", str(nnp_dir)),
+            ):
+                centroid_job = replace_substring_in_string_list(centroid_job, key, value)
+            string_list_to_textfile(
+                member_dir / centroid_job_name, centroid_job, read_only=True
+            )
 
         # Centroid model comparison (every NNP/centroid_<k>.model on every
         # data/<sys>_<j> labelled set, with a figure). The script is copied

@@ -1006,6 +1006,26 @@ def main(
                                 ["ln", "-nsf", str(centroid_apath), str(local_path)]
                             )
                             input_replace_dict["_R_CENTROID_MODEL_"] = centroid_model_fn
+                        # Centroid committee (training/prepare.py,
+                        # centroid_nb_models): link every member; the driver
+                        # moves the electron to their mean and logs their
+                        # spread. Without members (iterations before the
+                        # committee) the slot stays unfilled and the driver
+                        # uses the single model above.
+                        member_fns = []
+                        member = 1
+                        while True:
+                            member_fn = f"centroid_{member}_{padded_prev_iter}.model"
+                            member_apath = (training_path / "NNP" / member_fn).resolve()
+                            if not member_apath.is_file():
+                                break
+                            subprocess.call(
+                                ["ln", "-nsf", str(member_apath), str(local_path)]
+                            )
+                            member_fns.append(member_fn)
+                            member += 1
+                        if len(member_fns) > 1:
+                            input_replace_dict["_R_CENTROID_MODELS_"] = " ".join(member_fns)
 
                     # Get data files (starting points) if iteration is > 1,
                     # or at iteration 1 if starting_structures/000_* exist

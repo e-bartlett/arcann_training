@@ -95,6 +95,13 @@ def main(
             training_path / "NNP" / f"centroid_{padded_curr_iter}.model"
         )
         centroid_ok = centroid_model.is_file()
+        for member in range(1, training_json.get("centroid_nb_models", 1) + 1):
+            member_model = (
+                training_path / "NNP" / f"centroid_{member}_{padded_curr_iter}.model"
+            )
+            if not member_model.is_file():
+                arcann_logger.critical(f"MACE Centroid - {member_model} missing.")
+                centroid_ok = False
         if not centroid_ok:
             arcann_logger.critical(
                 f"MACE Centroid - {centroid_model} missing (run 'training check' "

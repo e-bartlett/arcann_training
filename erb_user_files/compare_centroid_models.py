@@ -30,6 +30,26 @@ Outputs go to ``<NNN>-training/centroid_compare/``:
                              median, p90, max, seen/unseen
     centroid_per_config.csv  one row per (model, config): error in A
     centroid_compare.png     the figure (also .pdf)
+
+Committees
+----------
+Since the committee change, iteration *k* also trains
+``NNP/centroid_<m>_<k>.model`` (m = 1..M; member 1 is copied to
+``centroid_<k>.model``, the model scored above). For every iteration with
+two or more members the script also writes:
+
+    committee_<k>_matrix.csv      one row per (member | mean, set, split): n,
+                                  RMSE, MAE, median, p90, max, seen/unseen
+    committee_<k>_per_config.csv  one row per (set, config): each member's error,
+                                  the committee-mean error, the spread
+    committee_<k>.png             the figure (also .pdf)
+
+The committee mean is taken around member 1 with minimum-image offsets, and the
+spread is the RMS distance of the members from that mean (also its max). The
+spread is useful as an uncertainty only if it tracks the error, so the script
+prints the Spearman rank correlation between them. The held-out test is a set
+the committee has not seen (j > k); on seen sets the val split, which only picked
+each member's checkpoint, is the next best.
 """
 
 from __future__ import annotations
@@ -62,6 +82,19 @@ def find_models(work: Path, max_iter: int | None):
         if max_iter is None or k <= max_iter:
             out[k] = p
     return dict(sorted(out.items()))
+
+
+def find_committees(work: Path, max_iter: int | None):
+    """{k: {m: path}} for NNP/centroid_<m>_<k>.model, iterations with >= 2 members."""
+    out = {}
+    for p in (work / "NNP").glob("centroid_*_[0-9][0-9][0-9].model"):
+        mt = re.match(r"^centroid_(\d+)_(\d{3})$", p.stem)
+        if not mt:
+            continue
+        m, k = int(mt.group(1)), int(mt.group(2))
+        if max_iter is None or k <= max_iter:
+            out.setdefault(k, {})[m] = p
+    return {k: dict(sorted(v.items())) for k, v in sorted(out.items()) if len(v) >= 2}
 
 
 def find_sets(work: Path, system: str, max_iter: int | None):
@@ -128,6 +161,26 @@ def periodic_error(pred, true, cells):
     d = pred - true
     d -= cells * np.round(d / cells)
     return np.linalg.norm(d, axis=1)
+
+
+def committee_mean_spread(preds, cells):
+    """preds (M, n, 3) -> mean (n, 3), RMS and max member distance from it (n,).
+
+    Offsets are taken from member 1 by minimum image, so members on opposite
+    sides of a periodic boundary average to the right place."""
+    d = preds - preds[0]
+    d -= cells * np.round(d / cells)
+    mean = preds[0] + d.mean(axis=0)
+    dev = d - d.mean(axis=0)
+    dist = np.linalg.norm(dev, axis=2)
+    return mean, np.sqrt((dist ** 2).mean(axis=0)), dist.max(axis=0)
+
+
+def spearman(x, y):
+    from scipy.stats import spearmanr
+    if len(x) < 3:
+        return float("nan")
+    return float(spearmanr(x, y).statistic)
 
 
 def stats(err):
@@ -250,6 +303,176 @@ def make_figure(models, sets, rmse, errors, split_of, out_png: Path, system: str
     plt.close(fig)
 
 
+def make_committee_figure(k, members, sets, crmse, rows, out_png: Path, system: str):
+    """crmse[label][j]: RMSE of a member ("1".."M") or "mean" on all of set j.
+    rows: per-config dicts with set, split, err_mean, spread_rms."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    plt.rcParams.update({
+        "font.size": 9, "axes.edgecolor": MUTED, "axes.labelcolor": INK2,
+        "xtick.color": INK2, "ytick.color": INK2, "axes.titlesize": 10,
+        "axes.titleweight": "bold", "axes.titlecolor": INK, "axes.titlelocation": "left",
+        "figure.facecolor": SURFACE, "axes.facecolor": SURFACE, "savefig.facecolor": SURFACE,
+    })
+    js = list(sets)
+    fig = plt.figure(figsize=(11.5, 4.6), constrained_layout=True)
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.1, 1.0])
+
+    # (a) RMSE per set: each member and the committee mean ------------------ #
+    ax = fig.add_subplot(gs[0, 0])
+    x = np.arange(len(js))
+    for i, m in enumerate(members):
+        ax.plot(x, [crmse[str(m)][j] for j in js], color=SERIES[i], lw=2, marker="o", ms=5,
+                mec=SURFACE, mew=1.2, zorder=2, label=f"member {m}")
+    ax.plot(x, [crmse["mean"][j] for j in js], color=INK, lw=2.4, marker="s", ms=6,
+            mec=SURFACE, mew=1.2, zorder=3, label="committee mean")
+    unseen = [b for b, j in enumerate(js) if j > k]
+    if unseen:
+        ax.axvspan(unseen[0] - 0.5, x[-1] + 0.5, color=GRID, alpha=0.6, lw=0, zorder=0)
+        ax.text(unseen[0] - 0.4, 0.02, "unseen", transform=ax.get_xaxis_transform(),
+                fontsize=8, color=INK2)
+    ax.set_xticks(x, [f"{j:03d}" for j in js])
+    ax.set_xlabel(f"labelled set ({system}_NNN)")
+    ax.set_ylabel("RMSE (Å)")
+    ax.set_ylim(bottom=0)
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    ax.set_title(f"a  Committee {k:03d}: RMSE on each labelled set")
+    ax.legend(frameon=False, fontsize=8, ncol=len(members) + 1,
+              loc="upper center", bbox_to_anchor=(0.5, -0.16))
+
+    # (b) spread vs committee-mean error, per config ------------------------ #
+    ax = fig.add_subplot(gs[0, 1])
+    spread = np.array([r["spread_rms"] for r in rows])
+    err = np.array([r["err_mean"] for r in rows])
+    seen = np.array([r["set"] <= k for r in rows])
+    split = np.array([r["split"] for r in rows])
+    groups = [("unseen sets", ~seen, SERIES[2], "o"),
+              ("seen, val split", seen & (split == "val"), SERIES[1], "D"),
+              ("seen, train split", seen & (split == "train"), SERIES[0], "o")]
+    lo = max(min(spread[spread > 0].min(), err[err > 0].min()), 1e-4)
+    hi = max(spread.max(), err.max())
+    ax.plot([lo, hi], [lo, hi], color=MUTED, lw=1, ls="--", zorder=1)
+    for tag, msk, c, mk in reversed(groups):
+        if msk.any():
+            ax.scatter(np.clip(spread[msk], lo, None), np.clip(err[msk], lo, None), s=24,
+                       marker=mk, color=c, edgecolor=SURFACE, lw=0.8, zorder=3, alpha=0.9,
+                       label=f"{tag} (n={msk.sum()}, ρ={spearman(spread[msk], err[msk]):.2f})")
+    # median error in spread quantile bins: does error rise with spread?
+    if len(spread) >= 20:
+        edges = np.quantile(spread, np.linspace(0, 1, 9))
+        idx = np.clip(np.searchsorted(edges, spread, side="right") - 1, 0, 7)
+        cx = [np.median(spread[idx == b]) for b in range(8) if (idx == b).any()]
+        cy = [np.median(err[idx == b]) for b in range(8) if (idx == b).any()]
+        ax.plot(cx, cy, color=INK, lw=2, zorder=4, label="median error per spread octile")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(lo, hi * 1.3)
+    ax.set_ylim(lo, hi * 1.3)
+    ax.set_xlabel("committee spread, RMS distance from mean (Å)")
+    ax.set_ylabel("committee-mean error (Å)")
+    ax.grid(color=GRID, lw=0.8, which="major")
+    ax.set_axisbelow(True)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    ax.set_title(f"b  Spread vs error, per config (all: ρ={spearman(spread, err):.2f})")
+    ax.legend(frameon=False, fontsize=7.5, loc="upper left")
+
+    fig.savefig(out_png, dpi=200)
+    fig.savefig(out_png.with_suffix(".pdf"))
+    plt.close(fig)
+
+
+def evaluate_committees(committees, sets, loaded, bounds, all_frames, device, batch_size,
+                        out: Path, system: str, plot_only: bool):
+    for k, members in committees.items():
+        per_config_csv = out / f"committee_{k:03d}_per_config.csv"
+        ms = list(members)
+        rows = []
+        if plot_only:
+            with per_config_csv.open() as fh:
+                for r in csv.DictReader(fh):
+                    rows.append({"set": int(r["set"]), "config": r["config"], "split": r["split"],
+                                 **{f"err_{m}": float(r[f"err_{m}_A"]) for m in ms},
+                                 "err_mean": float(r["err_mean_A"]),
+                                 "spread_rms": float(r["spread_rms_A"]),
+                                 "spread_max": float(r["spread_max_A"])})
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                preds = []
+                for m, path in members.items():
+                    preds.append(predict(path, all_frames, device, batch_size))
+                    print(f"  evaluated {path.name}")
+            preds = np.stack(preds)
+            for j in sets:
+                _, split, true, cells, configs = loaded[j]
+                pj = preds[:, bounds[j]]
+                mean, spread_rms, spread_max = committee_mean_spread(pj, cells)
+                errs = {m: periodic_error(pj[i], true, cells) for i, m in enumerate(ms)}
+                err_mean = periodic_error(mean, true, cells)
+                for c in range(len(true)):
+                    rows.append({"set": j, "config": configs[c], "split": split[c],
+                                 **{f"err_{m}": errs[m][c] for m in ms},
+                                 "err_mean": err_mean[c], "spread_rms": spread_rms[c],
+                                 "spread_max": spread_max[c]})
+            with per_config_csv.open("w", newline="") as fh:
+                w = csv.writer(fh)
+                w.writerow(["set", "config", "split", "seen"] + [f"err_{m}_A" for m in ms]
+                           + ["err_mean_A", "spread_rms_A", "spread_max_A"])
+                for r in rows:
+                    w.writerow([f"{r['set']:03d}", r["config"], r["split"], int(r["set"] <= k)]
+                               + [f"{r[f'err_{m}']:.6f}" for m in ms]
+                               + [f"{r[x]:.6f}" for x in ("err_mean", "spread_rms", "spread_max")])
+
+        labels = [str(m) for m in ms] + ["mean"]
+        crmse = {lab: {} for lab in labels}
+        with (out / f"committee_{k:03d}_matrix.csv").open("w", newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["model", "set", "split", "seen", "n", "rmse_A", "mae_A", "median_A",
+                        "p90_A", "max_A", "spread_rms_mean_A", "spearman_spread_err"])
+            for lab in labels:
+                key = "err_mean" if lab == "mean" else f"err_{lab}"
+                for j in sets:
+                    rj = [r for r in rows if r["set"] == j]
+                    for tag in ("all", "train", "val"):
+                        sel = [r for r in rj if tag == "all" or r["split"] == tag]
+                        if not sel:
+                            continue
+                        e = np.array([r[key] for r in sel])
+                        sp = np.array([r["spread_rms"] for r in sel])
+                        st = stats(e)
+                        if tag == "all":
+                            crmse[lab][j] = st["rmse"]
+                        w.writerow([lab, f"{j:03d}", tag, int(j <= k), st["n"]]
+                                   + [f"{st[x]:.6f}" for x in ("rmse", "mae", "median", "p90", "max")]
+                                   + [f"{sp.mean():.6f}", f"{spearman(sp, e):.4f}"])
+
+        print(f"\nCommittee {k:03d} (members {', '.join(map(str, ms))}): RMSE (Å) on all configs "
+              f"of each set; * = unseen")
+        print("model   " + "".join(f"{'set ' + format(j, '03d'):>12}" for j in sets))
+        for lab in labels:
+            name = f"m{lab}" if lab != "mean" else "mean"
+            print(f"{name:<8}" + "".join(f"{crmse[lab][j]:>11.4f}{'*' if j > k else ' '}" for j in sets))
+        spread = np.array([r["spread_rms"] for r in rows])
+        err = np.array([r["err_mean"] for r in rows])
+        print("Spread (RMS distance from the mean) vs committee-mean error, Spearman ρ:")
+        for tag, msk in (("all", np.ones(len(rows), bool)),
+                         ("seen, val split", np.array([r["set"] <= k and r["split"] == "val" for r in rows])),
+                         ("unseen sets", np.array([r["set"] > k for r in rows]))):
+            if msk.sum() >= 3:
+                print(f"  {tag:<16} n={msk.sum():4d}  ρ={spearman(spread[msk], err[msk]):.3f}  "
+                      f"mean spread {spread[msk].mean():.4f} A  mean error {err[msk].mean():.4f} A")
+        png = out / f"committee_{k:03d}.png"
+        make_committee_figure(k, ms, sets, crmse, rows, png, system)
+        print(f"committee outputs -> {out}  (committee_{k:03d}_matrix.csv, "
+              f"committee_{k:03d}_per_config.csv, {png.name}/.pdf)")
+
+
 # --------------------------------------------------------------------------- #
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
@@ -286,6 +509,10 @@ def main(argv=None):
     print(f"models  : {', '.join(f'{k:03d}' for k in models)}")
     print(f"sets    : {', '.join(f'{args.system}_{j:03d}' for j in sets)}")
 
+    committees = find_committees(work, max_iter)
+    if committees:
+        print(f"committees: {', '.join(f'{k:03d} ({len(v)} members)' for k, v in committees.items())}")
+    loaded = bounds = all_frames = device = None
     errors, split_of, configs_of = {}, {}, {}
     per_config_csv = out / "centroid_per_config.csv"
     if args.plot_only:
@@ -373,6 +600,10 @@ def main(argv=None):
     png = out / "centroid_compare.png"
     make_figure(models, sets, rmse, errors, split_of, png, args.system)
     print(f"\noutputs -> {out}  (centroid_matrix.csv, centroid_per_config.csv, {png.name}/.pdf)")
+
+    if committees:
+        evaluate_committees(committees, sets, loaded, bounds, all_frames, device,
+                            args.batch_size, out, args.system, args.plot_only)
     return 0
 
 

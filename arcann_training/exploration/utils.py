@@ -675,6 +675,19 @@ def generate_starting_points(
     starting_points_original = [
         str(_).split("/")[-1] for _ in orginal_starting_points_path
     ]
+    # Fork: as at iteration 1, the "original" starting set for LAMMPS is
+    # starting_structures/000_<system>_*.lmp when such files exist (so
+    # previous_start = false restarts from them), else user_files/<system>.lmp.
+    if exploration_type == "lammps":
+        starting_points_000 = sorted(
+            zzz.name
+            for zzz in Path(training_path / "starting_structures").glob(
+                f"000_{system_auto}_*.{file_extension}"
+            )
+            if "disturbed" not in zzz.name
+        )
+        if starting_points_000:
+            starting_points_original = starting_points_000
     starting_points_bckp = deepcopy(starting_points)
     starting_points_disturbed_bckp = deepcopy(starting_points_disturbed)
     starting_points_original_bckp = deepcopy(starting_points_original)

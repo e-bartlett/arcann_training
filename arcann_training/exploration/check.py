@@ -10,8 +10,12 @@ Last modified: 2024/07/14
 """
 
 # Standard library modules
+import json
 import logging
+import shutil
+import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 import re
 
@@ -33,6 +37,126 @@ from arcann_training.common.check import (
     check_dcd_is_valid,
     check_nc_is_valid,
 )
+
+
+# LAMMPS explorations whose driver checkpoints (user_files/he_mace_lammps.py):
+# a trajectory that stopped before its walltime with <prefix>.ckpt.json and no
+# "Total wall time:" is resubmitted from its checkpoint by this check, at most
+# MAX_RESUBMISSIONS times. Each run dir keeps the last resubmission in RESUME_FILE.
+MAX_RESUBMISSIONS = 20
+RESUME_FILE = "arcann_resume.json"
+# The job script appends a line to FAILED_FILE each time the MD exits with an
+# error (a crash, not a walltime stop/kill). A crashed run is resumed from its
+# checkpoint at most MAX_CRASH_RETRIES times.
+FAILED_FILE = "md_failed.txt"
+MAX_CRASH_RETRIES = 1
+
+
+def slurm_jobs_active(job_ids) -> bool:
+    """True if any of the Slurm job ids (e.g. '1234' or '1234_5') is still
+    pending or running. When squeue cannot answer, err on the active side so
+    nothing is resubmitted twice."""
+    job_ids = [str(_) for _ in job_ids if _]
+    if not job_ids:
+        return False
+    if shutil.which("squeue") is None:
+        return True
+    result = subprocess.run(
+        ["squeue", "-h", "-o", "%i", "-j", ",".join(job_ids)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 and "Invalid job id" not in result.stderr:
+        return True
+    return bool(result.stdout.strip())
+
+
+def recover_job_dirs(local_path: Path) -> bool:
+    """Return True if a job for this trajectory is still queued/running.
+    Otherwise move the files of JOB-<id> work dirs left by killed jobs back
+    into the run dir (so their checkpoint and outputs are seen)."""
+    arcann_logger = logging.getLogger("ArcaNN")
+    job_dirs = [
+        _ for _ in local_path.glob("JOB-*") if _.is_dir() and not _.is_symlink()
+    ]
+    job_ids = [_.name[len("JOB-") :] for _ in job_dirs]
+    if (local_path / RESUME_FILE).is_file():
+        job_ids.append(load_json_file(local_path / RESUME_FILE).get("job"))
+    if slurm_jobs_active(job_ids):
+        return True
+    for job_dir in job_dirs:
+        arcann_logger.warning(f"'{job_dir}': left by a killed job, recovering its files.")
+        for item in job_dir.iterdir():
+            if item.is_symlink():
+                item.unlink()
+            elif item.is_file():
+                item.replace(local_path / item.name)
+        try:
+            job_dir.rmdir()
+        except OSError:
+            arcann_logger.warning(f"'{job_dir}': leftover files, check manually.")
+    for link in local_path.glob("JOB-*"):
+        if link.is_symlink() and not link.exists():
+            link.unlink()
+    return False
+
+
+def resubmit_from_checkpoints(current_path: Path, exploration_type: str, to_resume: list) -> int:
+    """Resubmit the given trajectories (run dirs) as one array job of
+    job-array_<type>-deepmd_explore_*.sh with only their indexes. Returns the
+    number resubmitted."""
+    arcann_logger = logging.getLogger("ArcaNN")
+    job_files = sorted(current_path.glob(f"job-array_{exploration_type}-deepmd_explore_*.sh"))
+    if len(job_files) != 1:
+        arcann_logger.error(
+            f"Expected one job-array_{exploration_type}-deepmd_explore_*.sh, found {len(job_files)}: not resubmitting."
+        )
+        return 0
+    job_file = job_files[0]
+    params_file = current_path / job_file.name.replace("job-array_", "job-array-params_").replace(".sh", ".lst")
+    if not params_file.is_file() or shutil.which("sbatch") is None:
+        arcann_logger.error(f"'{params_file.name}' or sbatch missing: not resubmitting.")
+        return 0
+    # line 1 is the header; array task N reads line N + 2 (1-based)
+    task_index = {}
+    for line_index, line in enumerate(params_file.read_text().splitlines()[1:]):
+        task_index[line.split("/")[0]] = line_index
+    tasks = {}
+    for local_path in to_resume:
+        key = "_".join(local_path.relative_to(current_path).parts)
+        if key not in task_index:
+            arcann_logger.error(f"'{local_path}' not in '{params_file.name}': not resubmitting it.")
+            continue
+        tasks[task_index[key]] = local_path
+    if not tasks:
+        return 0
+    array = ",".join(str(_) for _ in sorted(tasks))
+    result = subprocess.run(
+        ["sbatch", f"--array={array}", f"./{job_file.name}"],
+        cwd=current_path,
+        capture_output=True,
+        text=True,
+    )
+    match = re.search(r"Submitted batch job (\d+)", result.stdout)
+    if result.returncode != 0 or not match:
+        arcann_logger.error(f"Resubmission failed: {result.stdout.strip()} {result.stderr.strip()}")
+        return 0
+    job_id = match.group(1)
+    arcann_logger.info(f"Resubmitted {len(tasks)} trajectories from checkpoints: job {job_id}, array {array}.")
+    for index, local_path in tasks.items():
+        resume_json = local_path / RESUME_FILE
+        count = load_json_file(resume_json).get("count", 0) if resume_json.is_file() else 0
+        with open(resume_json, "w") as f:
+            json.dump(
+                {
+                    "job": f"{job_id}_{index}",
+                    "count": count + 1,
+                    "submitted": datetime.now().isoformat(timespec="seconds"),
+                },
+                f,
+                indent=4,
+            )
+    return len(tasks)
 
 
 def main(
@@ -140,6 +264,10 @@ def main(
     skipped_count = 0
     forced_count = 0
     failed_explorations_list = []
+    running_count = 0
+    to_resume = {}
+    # Checkpoint/resume only exists in the hydrated-electron MACE driver
+    hydrated_electron_mode = main_json.get("hydrated_electron_mode", False)
 
     for system_auto_index, system_auto in enumerate(main_json["systems_auto"]):
         # Counters
@@ -188,6 +316,61 @@ def main(
                         local_path
                         / f"model_devi_{system_auto}_{it_nnp}_{padded_curr_iter}.out"
                     )
+                    checkpoint_file = (
+                        local_path
+                        / f"{system_auto}_{it_nnp}_{padded_curr_iter}.ckpt.json"
+                    )
+
+                    # Still queued/running? (else recover dirs of killed jobs)
+                    if hydrated_electron_mode and recover_job_dirs(local_path):
+                        running_count += 1
+                        arcann_logger.info(f"'{local_path}': job still queued/running.")
+                        continue
+
+                    # Unfinished with a checkpoint: resubmit (walltime stop/kill)
+                    if (
+                        hydrated_electron_mode
+                        and checkpoint_file.is_file()
+                        and not (local_path / "force").is_file()
+                        and not (
+                            lammps_output_file.is_file()
+                            and any(
+                                "Total wall time:" in f
+                                for f in textfile_to_string_list(lammps_output_file)
+                            )
+                        )
+                    ):
+                        resume_json = local_path / RESUME_FILE
+                        resubmissions = (
+                            load_json_file(resume_json).get("count", 0)
+                            if resume_json.is_file()
+                            else 0
+                        )
+                        checkpoint = load_json_file(checkpoint_file)
+                        failed_file = local_path / FAILED_FILE
+                        crashes = (
+                            len(textfile_to_string_list(failed_file))
+                            if failed_file.is_file()
+                            else 0
+                        )
+                        if crashes > MAX_CRASH_RETRIES:
+                            arcann_logger.critical(
+                                f"'{local_path}': MD crashed {crashes} times (see {FAILED_FILE} and the .log), not resubmitting."
+                                f" Fix it, or delete {FAILED_FILE} to retry, or create 'skip'."
+                            )
+                            failed_explorations_list.append(f"{local_path}")
+                            continue
+                        if resubmissions < MAX_RESUBMISSIONS:
+                            to_resume.setdefault("lammps", []).append(local_path)
+                            arcann_logger.info(
+                                f"'{local_path}': stopped at step {checkpoint['step']}/{checkpoint['nsteps']}, will resume."
+                            )
+                            continue
+                        arcann_logger.critical(
+                            f"'{local_path}': already resubmitted {resubmissions} times (max {MAX_RESUBMISSIONS})."
+                        )
+                        failed_explorations_list.append(f"{local_path}")
+                        continue
 
                     # Log if files are missing.
                     if not all(
@@ -453,6 +636,19 @@ def main(
         del timings, average_per_step, system_count
 
     del system_auto, it_nnp, it_number
+
+    resubmitted_count = 0
+    for exploration_type, local_paths in to_resume.items():
+        resubmitted_count += resubmit_from_checkpoints(
+            current_path, exploration_type, local_paths
+        )
+    if running_count or to_resume:
+        arcann_logger.warning(
+            f"'{running_count}' trajectories still queued/running, '{resubmitted_count}' resubmitted from checkpoints"
+            f" (of '{sum(len(_) for _ in to_resume.values())}' to resume)."
+        )
+        arcann_logger.warning(f"Run exploration check again once they finish.")
+
     if failed_explorations_list:
         string_list_to_textfile(
             (current_path / "failed_explorations.txt"),

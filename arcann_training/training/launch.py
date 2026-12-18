@@ -161,25 +161,31 @@ def main(
     if main_json.get("mlip_engine", "deepmd") == "mace" and main_json.get(
         "hydrated_electron_mode", False
     ):
-        centroid_dir = current_path / "centroid"
         centroid_job_name = (
             f"job_mace_centroid_{machine_spec['arch_type']}_{machine}.sh"
         )
-        if (centroid_dir / centroid_job_name).is_file():
-            change_directory(centroid_dir)
+        # One job per committee member, staged in centroid/<m>/ by prepare.
+        centroid_nb_models = training_json.get("centroid_nb_models", 1)
+        centroid_launched = 0
+        for member in range(1, centroid_nb_models + 1):
+            member_dir = current_path / "centroid" / f"{member}"
+            if not (member_dir / centroid_job_name).is_file():
+                arcann_logger.critical(
+                    f"MACE Centroid Train - '{member}' NOT launched - no {centroid_job_name}."
+                )
+                continue
+            change_directory(member_dir)
             try:
                 subprocess.run([machine_launch_command, f"./{centroid_job_name}"])
-                arcann_logger.info(f"MACE Centroid Train - launched.")
-                training_json["is_centroid_launched"] = True
+                arcann_logger.info(f"MACE Centroid Train - '{member}' launched.")
+                centroid_launched += 1
             except FileNotFoundError:
                 arcann_logger.critical(
-                    f"MACE Centroid Train - NOT launched - '{machine_launch_command}' not found."
+                    f"MACE Centroid Train - '{member}' NOT launched - '{machine_launch_command}' not found."
                 )
             change_directory(current_path)
-        else:
-            arcann_logger.critical(
-                f"MACE Centroid Train - NOT launched - no {centroid_job_name}."
-            )
+        if centroid_launched == centroid_nb_models:
+            training_json["is_centroid_launched"] = True
 
     arcann_logger.info(f"-" * 88)
     # Update the boolean in the training JSON

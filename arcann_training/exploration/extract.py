@@ -43,7 +43,7 @@ from arcann_training.exploration.utils import (
     get_system_disturb,
 )
 from arcann_training.common.xyz import parse_xyz_trajectory_file, write_xyz_frame
-from arcann_training.exploration.deviate import MIN_SELECTION_SPACING
+from arcann_training.exploration.deviate import MIN_SELECTION_SPACING_FS, time_to_steps
 
 
 def main(
@@ -626,14 +626,19 @@ def main(
                 if QbC_stats["selected_count"] > 0:
                     candidate_indexes = np.array(QbC_indexes["selected_indexes"])
                     gaps = np.diff(np.sort(candidate_indexes))
+                    min_spacing_steps = time_to_steps(
+                        MIN_SELECTION_SPACING_FS / 1000.0,
+                        exploration_json["systems_auto"][system_auto]["timestep_ps"],
+                    )
                     if (
                         hydrated_electron_mode
                         and gaps.size > 0
-                        and gaps.min() < MIN_SELECTION_SPACING
+                        and gaps.min() < min_spacing_steps
                     ):
                         arcann_logger.error(
                             f"{local_path}: selected configurations are {int(gaps.min())} steps apart "
-                            f"(minimum {MIN_SELECTION_SPACING}). Rerun: exploration deviate."
+                            f"(minimum {min_spacing_steps} steps = {MIN_SELECTION_SPACING_FS:g} fs). "
+                            f"Rerun: exploration deviate."
                         )
                         arcann_logger.error(f"Aborting...")
                         return 1
@@ -725,7 +730,14 @@ def main(
                             index_xyz = int(xyz_files.stem.split("_")[-1])
                             xyz_string = textfile_to_string_list(xyz_files)
                             if not is_cell_constant:
-                                extended_xyz_header = f'Lattice="{cella[index_xyz]} 0.0000 0.0000 0.0000 {cellb[index_xyz]} 0.0000 0.0000 0.0000 {cellc[index_xyz]}" Properties=species:S:1:pos:R:3 Frame={index_xyz}'
+                                if hydrated_electron_mode:
+                                    # Same box-size workaround as the
+                                    # min-structure branch above: cell.txt is
+                                    # not written per frame here, so it can't
+                                    # be indexed by frame.
+                                    extended_xyz_header = f'Lattice="{12.43} 0.0000 0.0000 0.0000 {12.43} 0.0000 0.0000 0.0000 {12.43}" Properties=species:S:1:pos:R:3 Frame={index_xyz}'
+                                else:
+                                    extended_xyz_header = f'Lattice="{cella[index_xyz]} 0.0000 0.0000 0.0000 {cellb[index_xyz]} 0.0000 0.0000 0.0000 {cellc[index_xyz]}" Properties=species:S:1:pos:R:3 Frame={index_xyz}'
                             else:
                                 extended_xyz_header = f'Lattice="{cella} 0.0000 0.0000 0.0000 {cellb} 0.0000 0.0000 0.0000 {cellc}" Properties=species:S:1:pos:R:3 Frame={index_xyz}'
                             if hydrated_electron_mode:

@@ -32,12 +32,28 @@ from arcann_training.exploration.utils import (
 )
 from arcann_training.common.xyz import parse_xyz_trajectory_file
 
-# Hard floor on the gap (in MD steps) between any two selected configurations
-# of one trajectory, applied after every selection path (crash window included).
-MIN_SELECTION_SPACING = 20
+# he selection constraints, given as times so they hold for any timestep_ps and
+# print interval (indexes are MD step numbers from the deviation file).
+# Hard floor on the gap between any two selected configurations of one
+# trajectory, applied after every selection path (crash window included).
+MIN_SELECTION_SPACING_FS = 20.0
+# If the last candidate is earlier than the end of the run minus this window
+# (crashed trajectory), every pre-selected candidate in the window before it is
+# kept (still subject to MIN_SELECTION_SPACING_FS).
+CRASH_WINDOW_PS = 0.5
+# A crashed trajectory (CRASH_FAILED_FILE, written by the explore job) that was
+# forced has every frame of its last CRASH_CANDIDATES_PS made a candidate,
+# below sigma_low included.
+CRASH_CANDIDATES_PS = 0.5
+CRASH_FAILED_FILE = "md_failed.txt"
 
 
-def enforce_min_spacing(indexes, min_spacing: int = MIN_SELECTION_SPACING) -> np.ndarray:
+def time_to_steps(time_ps: float, timestep_ps: float) -> int:
+    """Convert a time in ps to a whole number of MD steps (rounded up)."""
+    return int(np.ceil(time_ps / timestep_ps - 1e-9))
+
+
+def enforce_min_spacing(indexes, min_spacing: int) -> np.ndarray:
     """Greedily keep sorted indexes so consecutive kept ones are >= min_spacing apart."""
     kept = []
     for idx in np.sort(np.asarray(indexes, dtype=int)):
@@ -448,6 +464,43 @@ def main(
                                 (rejected, model_deviation[end_row_number:, :])
                             )
 
+                        # he: a crashed trajectory (md_failed.txt) that was
+                        # forced: its frames in the last CRASH_CANDIDATES_PS
+                        # before the end become candidates whatever their
+                        # deviation (the electron placement can fail while
+                        # the force deviation stays low). >= sigma_high stays
+                        # rejected.
+                        if (
+                            hydrated_electron_mode
+                            and (local_path / "force").is_file()
+                            and (local_path / CRASH_FAILED_FILE).is_file()
+                            and good.size > 0
+                            and (end_row_number < 0 or end_row_number > start_row_number)
+                        ):
+                            crash_steps = time_to_steps(
+                                CRASH_CANDIDATES_PS,
+                                exploration_json["systems_auto"][system_auto]["timestep_ps"],
+                            )
+                            used = (
+                                model_deviation[start_row_number:]
+                                if end_row_number < 0
+                                else model_deviation[start_row_number:end_row_number]
+                            )
+                            in_window = good[:, 0] > used[-1, 0] - crash_steps
+                            if in_window.any():
+                                candidates = np.vstack(
+                                    (
+                                        np.asarray(candidates).reshape(-1, model_deviation.shape[1]),
+                                        good[in_window],
+                                    )
+                                )
+                                candidates = candidates[np.argsort(candidates[:, 0])]
+                                good = good[~in_window]
+                                arcann_logger.info(
+                                    f"'{local_path}': crashed and forced, {int(in_window.sum())} frames of the last "
+                                    f"{CRASH_CANDIDATES_PS} ps added as candidates."
+                                )
+
                     elif (
                         exploration_json["systems_auto"][system_auto][
                             "exploration_type"
@@ -827,6 +880,15 @@ def main(
             "discarded_count": 0,
         }
         if hydrated_electron_mode:
+            # he: spacing / crash window converted from time to MD steps
+            timestep_ps = exploration_json["systems_auto"][system_auto]["timestep_ps"]
+            nb_steps = exploration_json["systems_auto"][system_auto]["nb_steps"]
+            min_spacing_steps = time_to_steps(MIN_SELECTION_SPACING_FS / 1000.0, timestep_ps)
+            crash_window_steps = time_to_steps(CRASH_WINDOW_PS, timestep_ps)
+            arcann_logger.debug(
+                f"he selection: min_spacing_steps={min_spacing_steps}, "
+                f"crash_window_steps={crash_window_steps}, nb_steps={nb_steps}"
+            )
             # he: deviations of the selected structures, appended per
             # trajectory below (candidates_all[count])
             count = 0
@@ -905,22 +967,22 @@ def main(
                             ).astype(int)
                         ]
 
-                        # Enforce minimum spacing of 40
+                        # Enforce the minimum spacing; if the trajectory
+                        # crashed before the end (last candidate earlier than
+                        # nb_steps - crash window), keep every candidate in
+                        # the crash window before the last one
                         selected = []
-
-                        #if frames last in set and last != max timestep, select more frequently
-                        #if traj crashed before the end
                         last_frame = pre_selected[-1]
 
-                        if last_frame <= 19000:
+                        if last_frame <= nb_steps - crash_window_steps:
                             for idx in pre_selected:
-                                if idx >= last_frame - 1000:
+                                if idx >= last_frame - crash_window_steps:
                                     selected.append(idx)
-                                elif not selected or abs(idx - selected[-1]) >= 40:
+                                elif not selected or abs(idx - selected[-1]) >= min_spacing_steps:
                                     selected.append(idx)
                         else:
                             for idx in pre_selected:
-                                if not selected or abs(idx - selected[-1]) >= 40:
+                                if not selected or abs(idx - selected[-1]) >= min_spacing_steps:
                                     selected.append(idx)
                         selected_indexes = np.array(selected, dtype=int)
 
@@ -928,7 +990,9 @@ def main(
                         selected_indexes = candidate_indexes
 
                     if hydrated_electron_mode:
-                        selected_indexes = enforce_min_spacing(selected_indexes)
+                        selected_indexes = enforce_min_spacing(
+                            selected_indexes, min_spacing_steps
+                        )
 
                     discarded_indexes = np.setdiff1d(candidate_indexes, selected_indexes)
 
