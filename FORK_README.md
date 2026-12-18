@@ -70,6 +70,41 @@ the number of printed frames (one committee evaluation per frame), so with a
 very small `print_interval_mult` it can take a noticeable share of the
 walltime.
 
+### On CPU nodes (symmetrix)
+
+If the exploration machine keyword (`user_machine_keyword_exp`) has
+`"arch_type": "cpu"`, `exploration prepare` writes the
+`job*_lammps-deepmd_explore_cpu_<machine>.sh` scripts instead and also copies
+`mace_symmetrix_prep.py` (from `arcann_training/assets/others/`) into each
+trajectory folder. The same `<system>.in` serves both: each CPU task
+
+1. runs `mace_symmetrix_prep.py`, which converts every committee `.model` to
+   `<iter>-exploration/symmetrix_models/mace_<nnp>_<iter>.symmetrix.json`
+   (`symmetrix_extract_mace`, only the `pair_coeff` elements). The first task
+   converts the models (about a minute each) while holding a lock, and the
+   other tasks reuse the files. It also writes
+   `<system>_<nnp>_<iter>.symmetrix.in`, the `.in` with
+   `pair_style symmetrix/mace` and `pair_coeff * * <model 0 JSON> <elements>`;
+2. runs that input with the symmetrix build's LAMMPS Python module, on
+   `OMP_NUM_THREADS` threads;
+3. runs `mace_model_devi.py --backend symmetrix` on the JSONs, which gives
+   the same `model_devi_*.out` as the GPU path, much faster on CPU than
+   PyTorch.
+
+`exploration check / deviate / extract` are unchanged. The CPU path needs the
+symmetrix build (`README.md`, section 2b) and `avx512` nodes. Examples:
+`erb_user_files/mace_non_he/job*_cpu_kuhpc.sh`, plus the
+`sixhour_cpu_explore` keyword in `erb_user_files/machine.json`. You can switch
+between GPU and CPU from one iteration to the next by changing
+`user_machine_keyword_exp` before `exploration prepare`. Models trained with
+cuEquivariance must be saved as plain e3nn `.model` files, which `mace` does
+by default at the end of training, for `symmetrix_extract_mace` to read them.
+
+The splines start at `SYMMETRIX_R_MIN` (default 0.5 Å, set in the job
+script). LAMMPS stops with `Out of bounds in MACE` if two atoms come closer
+than that. ArcaNN then treats it like any crashed trajectory, and the frames
+before the crash still count.
+
 ## MACE training data
 
 `labeling extract` (with `mlip_engine: "mace"`, CP2K labeling) writes each

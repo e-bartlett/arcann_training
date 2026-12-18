@@ -152,6 +152,62 @@ for `fix temp/csvr`).
    export MACE_ENV=/kuhpc/work/thompson/t485j478/conda/mace_lammps
    ```
 
+## 2b. CPU exploration build (symmetrix, optional)
+
+Explorations can also run on CPU nodes, which is useful when GPU queues are busy.
+LAMMPS then evaluates MACE with [symmetrix](https://github.com/wcwitt/symmetrix)
+(`pair_style symmetrix/mace`, a spline form of the model, OpenMP threads) instead of
+ML-IAP on a GPU. The GPU LAMMPS build above can't do this: it has no `pair_symmetrix`
+and needs CUDA. So the CPU path needs its own LAMMPS build. Your `<system>.in` does not
+change: the CPU job swaps the pair style itself (see `FORK_README.md`).
+
+The build is a venv on top of the `mace_lammps` env (torch and mace-torch are needed to
+convert the models), with the symmetrix Python package, and LAMMPS built with
+`pair_symmetrix` + PYTHON + EXTRA-DUMP + EXTRA-FIX. It targets AVX-512, so CPU explorations
+must run on `avx512` nodes.
+
+> Members of `hpc_thompson` can use the existing build directly:
+> `SYMMETRIX_BUILD=/kuhpc/work/thompson/e497b540/symmetrix_build` (the default in the job
+> scripts). It was built before `build_symmetrix_cpu.sh` cleared the conda environment, so it
+> links against libraries in `e497b540`'s `basic` conda env and its standalone `lmp` binary
+> does not work. The job scripts only use its Python module, which does work. Rebuild with the
+> steps below for a self-contained copy.
+
+1. Get the sources into a build folder in `work`. LAMMPS must be the 10 Sep 2025 release or
+   newer (tested: `stable`/`release` 13 Nov 2026, symmetrix 0.3.1):
+
+   ```bash
+   mkdir -p /kuhpc/work/thompson/t485j478/symmetrix_build && cd /kuhpc/work/thompson/t485j478/symmetrix_build
+   git clone -b release https://github.com/lammps/lammps
+   git clone --recursive https://github.com/wcwitt/symmetrix
+   cp /path/to/arcann_training/erb_user_files/mace_non_he/build_symmetrix_cpu.sh ./
+   ```
+
+2. Submit the build (about 15 minutes) from a shell **with no conda env active**. The script
+   also clears conda's compiler and linker variables, because a leaked
+   `-rpath <env>/lib` makes the build depend on that env:
+
+   ```bash
+   conda deactivate   # repeat until no env is active
+   BUILD_DIR=/kuhpc/work/thompson/t485j478/symmetrix_build \
+   MACE_ENV=/kuhpc/work/thompson/t485j478/conda/mace_lammps \
+   sbatch --export=ALL build_symmetrix_cpu.sh
+   ```
+
+   It ends with `BUILD OK`. The line before should read
+   `PYTHON, EXTRA-DUMP, EXTRA-FIX, pair symmetrix/mace: yes`, and there should be no `WARNING`
+   about an RPATH.
+
+3. Point the CPU job scripts at it in the shell you run ArcaNN from (SLURM passes it on), or
+   change the default in the scripts:
+
+   ```bash
+   export SYMMETRIX_BUILD=/kuhpc/work/thompson/t485j478/symmetrix_build
+   ```
+
+To use other CPUs, set `ARCH_FLAGS` (for example `-march=x86-64-v3` for AVX2) when building,
+and change the `subpartition` of the CPU machine keyword to match.
+
 ## 3. Prepare for running ArcaNN
 
 When you are ready to convert your CP2K data to MACE compatible data,
@@ -207,7 +263,8 @@ The following guide lists each file in `user_files/` and what to change for a ne
 - **`dptrain_3.0.json`** (DeePMD only)
   - `type_map` (O, H, X → Si, O, H), `sel` (maximum neighbors per type), `neuron`, and `atom_ener` per type.
 - **`machine.json`**
-  - `project_name`: your username or account, in all 5 places (e497b540 → t485j478).
+  - `project_name`: your username or account, in every entry (e497b540 → t485j478).
+  - `sixhour_cpu_explore` is the CPU exploration keyword (`arch_type: "cpu"`, `avx512` nodes). To explore on CPU, set `"user_machine_keyword_exp": "sixhour_cpu_explore"` in `input.json` before `exploration prepare`. ArcaNN then uses the `_cpu_` job scripts below.
 - **`mace_prep.py`** (converts the initial CP2K dataset to extxyz)
   - Rewrite it for your data: input folder, atom count, `symbols` in file order, cell, the config indices to read, CP2K output filenames and output name.
   - Remove the electron-centroid part at the end.
@@ -220,6 +277,11 @@ The following guide lists each file in `user_files/` and what to change for a ne
   - The top-level erb versions run the hydrated-electron Python driver (`MACE_DRIVER_DIR`, centroid model).
   - Set the `MACE_ENV` default to your environment (`mace_lammps` → `/kuhpc/work/thompson/t485j478/conda/mace_lammps`).
   - Keep the file names. ArcaNN looks for `job_lammps-deepmd_explore_*` even when the engine is MACE.
+- **`job_lammps-deepmd_explore_cpu_kuhpc.sh`** and **`job-array_lammps-deepmd_explore_cpu_kuhpc.sh`** (optional, CPU explorations)
+  - Copy them from `mace_non_he/` if you want to explore on CPU nodes (section 2b). They are used when the exploration machine keyword has `arch_type: "cpu"`.
+  - Set the `SYMMETRIX_BUILD` default to your build, or export it.
+  - `SYMMETRIX_R_MIN` (default 0.5 Å) is the shortest interatomic distance the model splines cover. LAMMPS stops with `Out of bounds in MACE` if two atoms get closer than that.
+  - `#SBATCH --cpus-per-task`: OpenMP threads for LAMMPS and the deviation step. 8 is a good start.
 - **`job_mace_train_gpu_kuhpc.sh`**
   - `MACE_ENV`: path to your environment.
   - Optional: add `--enable_cueq TRUE` if your environment has cuEquivariance (recommended and enabled in the latest mace\_lammps environment build).

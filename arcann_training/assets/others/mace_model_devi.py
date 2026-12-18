@@ -21,11 +21,23 @@ The dump is the ``dump ... custom ... id type x y z`` that
 ``exploration prepare`` adds to the LAMMPS input (sorted by id). LAMMPS type
 -> element comes from the ``pair_coeff * * <elements>`` line of that input.
 
-Runs in the MACE env (mace-torch, ase, numpy); it does not need ArcaNN.
+Backends (``--backend``):
+- ``mace`` (default): the committee's ``.model`` files through
+  ``mace.calculators.MACECalculator`` on ``--device`` (the GPU explore job).
+- ``symmetrix``: the committee's ``.symmetrix.json`` files (made by
+  ``mace_symmetrix_prep.py``) through the ``symmetrix`` ASE calculator, on
+  ``OMP_NUM_THREADS`` CPU threads (the CPU explore job). Much faster on CPU
+  than PyTorch.
+
+Runs in the MACE env (mace-torch, ase, numpy), or for ``symmetrix`` in an env
+with the ``symmetrix`` Python package; it does not need ArcaNN.
 
 Usage:
     python mace_model_devi.py --lammps-in X.in --dump X_devi.lammpstrj \
         --out model_devi_X.out --models a.model b.model c.model [--device cuda]
+    python mace_model_devi.py --backend symmetrix --lammps-in X.in \
+        --dump X_devi.lammpstrj --out model_devi_X.out \
+        --models a.symmetrix.json b.symmetrix.json c.symmetrix.json
 """
 
 import argparse
@@ -108,6 +120,25 @@ def model_devi_row(forces_comm, stress_comm, volume, natoms):
     return v_row + [np.max(f_devi), np.min(f_devi), np.mean(f_devi)]
 
 
+class SymmetrixCommittee:
+    """The committee as one symmetrix calculator per model, returning the
+    same ``forces_comm`` / ``stress_comm`` (3x3) as MACECalculator."""
+
+    def __init__(self, model_paths, dtype):
+        from symmetrix import Symmetrix
+
+        self.calcs = [Symmetrix(p, dtype=dtype, use_kokkos=False) for p in model_paths]
+
+    def evaluate(self, atoms):
+        forces, stresses = [], []
+        for calc in self.calcs:
+            atoms.calc = calc
+            forces.append(atoms.get_forces())
+            stresses.append(atoms.get_stress(voigt=False))
+        atoms.calc = None
+        return np.array(forces), np.array(stresses)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--lammps-in", required=True, type=Path)
@@ -116,19 +147,24 @@ def main(argv=None):
     parser.add_argument("--models", required=True, nargs="+")
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--default-dtype", default="float64")
+    parser.add_argument("--backend", choices=("mace", "symmetrix"), default="mace")
     args = parser.parse_args(argv)
 
     from ase import Atoms
-    from mace.calculators import MACECalculator
 
     if len(args.models) < 2:
         print("ERROR: need at least 2 committee models.", file=sys.stderr)
         return 1
 
     elements = read_pair_coeff_elements(args.lammps_in)
-    calc = MACECalculator(
-        model_paths=args.models, device=args.device, default_dtype=args.default_dtype
-    )
+    if args.backend == "symmetrix":
+        committee = SymmetrixCommittee(args.models, args.default_dtype)
+    else:
+        from mace.calculators import MACECalculator
+
+        calc = MACECalculator(
+            model_paths=args.models, device=args.device, default_dtype=args.default_dtype
+        )
 
     nframes = 0
     with args.out.open("w") as out:
@@ -149,14 +185,14 @@ def main(argv=None):
                 cell=cell,
                 pbc=True,
             )
-            atoms.calc = calc
-            atoms.get_forces()
-            row = model_devi_row(
-                calc.results["forces_comm"],
-                calc.results.get("stress_comm"),
-                atoms.get_volume(),
-                len(atoms),
-            )
+            if args.backend == "symmetrix":
+                forces_comm, stress_comm = committee.evaluate(atoms)
+            else:
+                atoms.calc = calc
+                atoms.get_forces()
+                forces_comm = calc.results["forces_comm"]
+                stress_comm = calc.results.get("stress_comm")
+            row = model_devi_row(forces_comm, stress_comm, atoms.get_volume(), len(atoms))
             out.write("%12d" % step + "".join(" %14.6e" % v for v in row) + "\n")
             out.flush()
             nframes += 1

@@ -133,6 +133,12 @@ def main(
     mace_model_devi_script = (
         deepmd_iterative_path / "assets" / "others" / "mace_model_devi.py"
     )
+    # CPU explorations (machine keyword with arch_type "cpu") run LAMMPS with
+    # pair_symmetrix: the explore job converts the committee and the .in with
+    # mace_symmetrix_prep.py (copied in below).
+    mace_symmetrix_prep_script = (
+        deepmd_iterative_path / "assets" / "others" / "mace_symmetrix_prep.py"
+    )
 
     # Load the previous exploration and training JSON
     if curr_iter > 0:
@@ -384,12 +390,11 @@ def main(
                     )
                     arcann_logger.error(f"Aborting...")
                     return 1
-                if not mace_model_devi_script.is_file():
-                    arcann_logger.error(
-                        f"'{mace_model_devi_script}' not found. Please BUG REPORT!"
-                    )
-                    arcann_logger.error(f"Aborting...")
-                    return 1
+                for zzz in (mace_model_devi_script, mace_symmetrix_prep_script):
+                    if not zzz.is_file():
+                        arcann_logger.error(f"'{zzz}' not found. Please BUG REPORT!")
+                        arcann_logger.error(f"Aborting...")
+                        return 1
 
             # Add cell info to the LAMMPS input file
             index_run = next(
@@ -978,6 +983,12 @@ def main(
                             python_to_string_list(mace_model_devi_script),
                             read_only=True,
                         )
+                        if arch_type == "cpu":
+                            string_list_to_textfile(
+                                local_path / "mace_symmetrix_prep.py",
+                                python_to_string_list(mace_symmetrix_prep_script),
+                                read_only=True,
+                            )
 
                     if hydrated_electron_mode:
                         # Tandem: the frozen centroid model the driver uses to

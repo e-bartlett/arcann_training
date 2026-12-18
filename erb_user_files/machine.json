@@ -53,6 +53,21 @@
                 "exploration"
             ]
         },
+        "sixhour_cpu_explore": {
+            "project_name": "e497b540",
+            "allocation_name": "hpc.crc.ku.edu",
+            "arch_name": "none",
+            "arch_type": "cpu",
+            "partition": "sixhour",
+            "subpartition": "avx512",
+            "qos": {
+                "myqos": 21600
+            },
+            "valid_for": [
+                "exploration"
+            ],
+            "default": []
+        },
         "bigjay_cpu_queue": {
             "project_name": "e497b540",
             "allocation_name": "hpc.crc.ku.edu",
